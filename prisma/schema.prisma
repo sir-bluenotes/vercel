@@ -1,0 +1,240 @@
+// StockFlow — Prisma schema
+// Design note: profitability is preserved through immutable CostLayers.
+// Every purchase creates a CostLayer with a `remaining` quantity. Sales
+// consume layers oldest-first (FIFO) via CostConsumption rows, so historical
+// margins are never destroyed when a supplier changes their price.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider  = "postgresql"
+  url       = env("DATABASE_URL")
+  directUrl = env("DIRECT_URL")
+}
+
+enum ProductStatus {
+  ACTIVE
+  INACTIVE
+  DISCONTINUED
+}
+
+enum MovementType {
+  PURCHASE
+  SALE
+  ADJUSTMENT
+  RETURN
+  TRANSFER
+}
+
+enum PaymentMethod {
+  CASH
+  MPESA
+  CARD
+  BANK_TRANSFER
+  CREDIT
+}
+
+// ─────────────────────────────────────────────────────────────
+// Auth — single business owner
+// ─────────────────────────────────────────────────────────────
+model User {
+  id           String   @id @default(cuid())
+  email        String   @unique
+  name         String
+  passwordHash String
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+}
+
+// ─────────────────────────────────────────────────────────────
+// Catalogue
+// ─────────────────────────────────────────────────────────────
+model Category {
+  id        String    @id @default(cuid())
+  name      String    @unique
+  createdAt DateTime  @default(now())
+  products  Product[]
+}
+
+model Supplier {
+  id        String     @id @default(cuid())
+  name      String
+  phone     String?
+  email     String?
+  address   String?
+  notes     String?
+  createdAt DateTime   @default(now())
+  updatedAt DateTime   @updatedAt
+  products  Product[]
+  purchases Purchase[]
+}
+
+model Product {
+  id              String        @id @default(cuid())
+  name            String
+  sku             String        @unique
+  categoryId      String
+  supplierId      String?
+  sellingPrice    Decimal       @db.Decimal(12, 2)
+  // Snapshot of the most recent supplier cost. Kept for quick display only —
+  // the authoritative cost for profit is always read from CostLayers (FIFO).
+  currentCost     Decimal       @db.Decimal(12, 2)
+  quantityInStock Int           @default(0)
+  minStockLevel   Int           @default(0)
+  status          ProductStatus @default(ACTIVE)
+  createdAt       DateTime      @default(now())
+  updatedAt       DateTime      @updatedAt
+
+  category      Category            @relation(fields: [categoryId], references: [id])
+  supplier      Supplier?           @relation(fields: [supplierId], references: [id])
+  inventory     Inventory?
+  purchaseItems PurchaseItem[]
+  saleItems     SaleItem[]
+  costLayers    CostLayer[]
+  movements     InventoryMovement[]
+
+  @@index([categoryId])
+  @@index([supplierId])
+  @@index([status])
+}
+
+// 1:1 stock snapshot per product. Kept in sync with Product.quantityInStock
+// inside the same transaction; also holds stock-take metadata.
+model Inventory {
+  id             String    @id @default(cuid())
+  productId      String    @unique
+  quantityOnHand Int       @default(0)
+  lastCountedAt  DateTime?
+  updatedAt      DateTime  @updatedAt
+  product        Product   @relation(fields: [productId], references: [id], onDelete: Cascade)
+}
+
+// ─────────────────────────────────────────────────────────────
+// Purchases / restocking — never deleted (audit trail)
+// ─────────────────────────────────────────────────────────────
+model Purchase {
+  id           String         @id @default(cuid())
+  supplierId   String?
+  reference    String?
+  purchaseDate DateTime       @default(now())
+  notes        String?
+  createdAt    DateTime       @default(now())
+  supplier     Supplier?      @relation(fields: [supplierId], references: [id])
+  items        PurchaseItem[]
+
+  @@index([supplierId])
+  @@index([purchaseDate])
+}
+
+model PurchaseItem {
+  id         String     @id @default(cuid())
+  purchaseId String
+  productId  String
+  quantity   Int
+  unitCost   Decimal    @db.Decimal(12, 2)
+  purchase   Purchase   @relation(fields: [purchaseId], references: [id], onDelete: Cascade)
+  product    Product    @relation(fields: [productId], references: [id])
+  costLayer  CostLayer?
+
+  @@index([purchaseId])
+  @@index([productId])
+}
+
+// ─────────────────────────────────────────────────────────────
+// FIFO cost layers
+// ─────────────────────────────────────────────────────────────
+model CostLayer {
+  id             String            @id @default(cuid())
+  productId      String
+  purchaseItemId String?           @unique
+  unitCost       Decimal           @db.Decimal(12, 2)
+  quantity       Int // original quantity added by the purchase
+  remaining      Int // quantity still available to consume (FIFO)
+  createdAt      DateTime          @default(now())
+  product        Product           @relation(fields: [productId], references: [id])
+  purchaseItem   PurchaseItem?     @relation(fields: [purchaseItemId], references: [id])
+  consumptions   CostConsumption[]
+
+  @@index([productId])
+  @@index([createdAt])
+}
+
+// Links a sold unit-batch back to the exact cost layer it came from.
+model CostConsumption {
+  id          String    @id @default(cuid())
+  saleItemId  String
+  costLayerId String
+  quantity    Int
+  unitCost    Decimal   @db.Decimal(12, 2)
+  saleItem    SaleItem  @relation(fields: [saleItemId], references: [id], onDelete: Cascade)
+  costLayer   CostLayer @relation(fields: [costLayerId], references: [id])
+
+  @@index([saleItemId])
+  @@index([costLayerId])
+}
+
+// ─────────────────────────────────────────────────────────────
+// Sales
+// ─────────────────────────────────────────────────────────────
+model Sale {
+  id            String        @id @default(cuid())
+  reference     String?
+  saleDate      DateTime      @default(now())
+  customerName  String?
+  paymentMethod PaymentMethod @default(CASH)
+  notes         String?
+  createdAt     DateTime      @default(now())
+  items         SaleItem[]
+
+  @@index([saleDate])
+}
+
+model SaleItem {
+  id           String            @id @default(cuid())
+  saleId       String
+  productId    String
+  quantity     Int
+  sellingPrice Decimal           @db.Decimal(12, 2)
+  // Cost of goods sold for this line, summed from the consumed FIFO layers.
+  cogs         Decimal           @db.Decimal(12, 2)
+  sale         Sale              @relation(fields: [saleId], references: [id], onDelete: Cascade)
+  product      Product           @relation(fields: [productId], references: [id])
+  consumptions CostConsumption[]
+  profitRecord ProfitRecord?
+
+  @@index([saleId])
+  @@index([productId])
+}
+
+// ─────────────────────────────────────────────────────────────
+// Reporting + audit
+// ─────────────────────────────────────────────────────────────
+model ProfitRecord {
+  id          String   @id @default(cuid())
+  saleItemId  String   @unique
+  date        DateTime @default(now())
+  revenue     Decimal  @db.Decimal(12, 2)
+  cogs        Decimal  @db.Decimal(12, 2)
+  grossProfit Decimal  @db.Decimal(12, 2)
+  saleItem    SaleItem @relation(fields: [saleItemId], references: [id], onDelete: Cascade)
+
+  @@index([date])
+}
+
+model InventoryMovement {
+  id        String       @id @default(cuid())
+  productId String
+  type      MovementType
+  quantity  Int // positive = stock in, negative = stock out
+  reason    String?
+  reference String?
+  date      DateTime     @default(now())
+  createdAt DateTime     @default(now())
+  product   Product      @relation(fields: [productId], references: [id])
+
+  @@index([productId])
+  @@index([type])
+  @@index([date])
+}
